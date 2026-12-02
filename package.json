@@ -16,7 +16,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@cloudflare/workers-oauth-provider": "^1.2.4",
+    "@cloudflare/workers-oauth-provider": "^1.4.0",
     "@modelcontextprotocol/server": "2.4.0",
     "agents": "^0.34.1",
     "yaml": "^2.9.1",
