@@ -23,13 +23,13 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@cloudflare/vitest-plugin": "^1.10.0",
+    "@cloudflare/vitest-plugin": "^1.10.3",
     "@types/node": "^26.6.11",
-    "oxfmt": "^0.80.0",
-    "oxlint": "^1.95.0",
-    "prettier": "^3.10.1",
+    "oxfmt": "^0.81.0",
+    "oxlint": "^1.96.0",
+    "prettier": "^3.10.2",
     "typescript": "7.0.2",
     "vitest": "^5.1.2",
-    "wrangler": "^4.169.0"
+    "wrangler": "^4.171.0"
   }
 }
