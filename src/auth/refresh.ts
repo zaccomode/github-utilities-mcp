@@ -14,8 +14,9 @@
  * with a key derived from the spent refresh token. Any other refresh holding
  * the same token finds the row, waits for the pair and returns it, so every
  * racer agrees on one pair and nobody revokes anything. The row outlives the
- * race for a few minutes, which also covers a client retrying a refresh whose
- * response it lost.
+ * race by a little over an hour, which also covers a client retrying a refresh
+ * whose response it lost, and lets a request still holding the old pair find
+ * the new one (see `newerUserToken`).
  *
  * A refresh that takes over an abandoned claim cannot tell a dead grant from
  * one whose earlier claimer spent the token and saved the new pair into the
@@ -39,8 +40,14 @@ import { GitHubUnavailable, type UserTokenSet, refreshUserToken } from "./user-o
 /** The wait suggested to a client when there is no better estimate. */
 const DEFAULT_RETRY_AFTER_SECONDS = 5;
 
-/** How long a finished refresh's pair stays available to latecomers. */
-const HANDOFF_TTL_MS = 10 * 60 * 1000;
+/**
+ * How long a finished refresh's pair stays available to latecomers. Longer
+ * than an MCP access token lives (an hour; see `ACCESS_TOKEN_TTL` in
+ * src/index.ts), because an access token issued before the refresh carries
+ * the old GitHub pair for its whole life, and `newerUserToken` looks here to
+ * swap it for the new one when GitHub rejects the old.
+ */
+const HANDOFF_TTL_MS = 70 * 60 * 1000;
 
 /** A claim older than this with no pair is treated as abandoned. */
 const CLAIM_TIMEOUT_MS = 30 * 1000;
@@ -185,6 +192,32 @@ export async function renewUserToken(
 		}
 	}
 	throw new RefreshInProgress();
+}
+
+/**
+ * The newest pair a finished refresh has left for `current`, if it differs
+ * from `current`. Read-only: it never calls GitHub and never spends a refresh
+ * token, so an API request may use it when GitHub rejects the user token it
+ * holds. That happens when another session sharing the grant has refreshed
+ * the GitHub token since this request's MCP access token was issued, because
+ * each access token carries its own copy of the grant's props.
+ */
+export async function newerUserToken(
+	env: AppEnv,
+	current: UserTokenSet,
+): Promise<UserTokenSet | undefined> {
+	if (!current.refreshToken) {
+		return undefined;
+	}
+	try {
+		const newest = await latest(env, current);
+		return newest !== current && newest.accessToken !== current.accessToken
+			? newest
+			: undefined;
+	} catch (error) {
+		console.error("Could not look up a newer user token:", error);
+		return undefined;
+	}
 }
 
 async function refreshAsClaimer(
