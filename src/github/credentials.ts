@@ -44,7 +44,9 @@ export function createCredentials(
 		// write the replacement back to. But another session sharing this grant
 		// may already have refreshed it, leaving the new pair behind, and this
 		// request's MCP access token still carries the old one. Picking that
-		// pair up spends nothing.
+		// pair up spends nothing. It lasts only for this request, so each
+		// request on a stale MCP token pays one rejected call and a D1 read
+		// until the client refreshes, at most an hour.
 		async renew() {
 			const newer = await newerUserToken(env, userTokens);
 			if (!newer) {

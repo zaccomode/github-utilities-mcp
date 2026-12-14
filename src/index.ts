@@ -3,7 +3,7 @@ import { OAuthError, OAuthProvider } from "@cloudflare/workers-oauth-provider";
 import { createMcpHandler } from "agents/mcp/server";
 import { authorizeHandler } from "./auth/handler";
 import { type GrantProps, grantRefFromRequest, isGrantProps } from "./auth/props";
-import { RefreshInProgress, renewUserToken } from "./auth/refresh";
+import { ACCESS_TOKEN_TTL_SECONDS, RefreshInProgress, renewUserToken } from "./auth/refresh";
 import { ReauthorizationRequired } from "./auth/user-oauth";
 import { handleWebhook } from "./auth/webhook";
 import { installationStatus } from "./db/tenants";
@@ -33,7 +33,7 @@ export const MCP_HANDLER_OPTIONS = {
  * GitHub token pair. See the note on `TokenSource.renew` in github/client.ts for
  * why refreshing anywhere else would brick the grant.
  */
-const ACCESS_TOKEN_TTL = 60 * 60;
+const ACCESS_TOKEN_TTL = ACCESS_TOKEN_TTL_SECONDS;
 
 /** Under GitHub's ~6 month refresh window, so ours never outlives theirs. */
 const REFRESH_TOKEN_TTL = 150 * 24 * 60 * 60;
@@ -55,7 +55,10 @@ const MIN_ACCESS_TOKEN_TTL = 60;
  * with a margin, so the client refreshes before GitHub starts refusing it.
  */
 function accessTokenTtlFor(githubExpiresAt: number, now: number): number {
-	const remaining = githubExpiresAt - now - 5 * 60;
+	const remaining = Math.floor(githubExpiresAt - now - 5 * 60);
+	if (!Number.isFinite(remaining)) {
+		return ACCESS_TOKEN_TTL;
+	}
 	return Math.max(MIN_ACCESS_TOKEN_TTL, Math.min(ACCESS_TOKEN_TTL, remaining));
 }
 
@@ -160,6 +163,14 @@ function getProvider(env: AppEnv): OAuthProvider<AppEnv> {
 
 			if (grantType === "authorization_code") {
 				return { accessTokenTTL: ACCESS_TOKEN_TTL, refreshTokenTTL: REFRESH_TOKEN_TTL };
+			}
+
+			// No refresh token means GitHub issued a token that never expires
+			// (the app has expiring user tokens turned off). `expiresAt` is then
+			// only a placeholder, and "renewing" would spend nothing but would
+			// fail with `bad_refresh_token` and revoke a working grant.
+			if (!current.user.refreshToken) {
+				return { accessTokenTTL: ACCESS_TOKEN_TTL };
 			}
 
 			const now = Math.floor(Date.now() / 1000);

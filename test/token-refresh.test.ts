@@ -269,4 +269,20 @@ describe("refreshing at the token endpoint", () => {
 		const body = (await response.json()) as { expires_in: number };
 		expect(body.expires_in).toBe(60 * 60);
 	});
+
+	it("never renews a GitHub token that came without a refresh token", async () => {
+		// A non-expiring GitHub token: expiresAt is a placeholder that has
+		// passed, and there is nothing to refresh with.
+		const grant = await grantDueForRenewal("", 0);
+		const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+		const response = await post("/token", {
+			grant_type: "refresh_token",
+			refresh_token: grant.refreshToken,
+			client_id: grant.clientId,
+		});
+
+		expect(response.status).toBe(200);
+		expect(fetchSpy).not.toHaveBeenCalled();
+	});
 });

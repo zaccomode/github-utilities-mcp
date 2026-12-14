@@ -1,7 +1,13 @@
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppEnv } from "../src/env";
-import { RefreshInProgress, newerUserToken, renewUserToken } from "../src/auth/refresh";
+import {
+	ACCESS_TOKEN_TTL_SECONDS,
+	HANDOFF_TTL_MS,
+	RefreshInProgress,
+	newerUserToken,
+	renewUserToken,
+} from "../src/auth/refresh";
 import { createCredentials } from "../src/github/credentials";
 import {
 	DEFAULT_RETRY_AFTER_SECONDS,
@@ -587,6 +593,10 @@ describe("newerUserToken", () => {
 		unspent.add("newer-self");
 		const renewed = await renewUserToken(appEnv, pair("newer-self"));
 		expect(await newerUserToken(appEnv, renewed)).toBeUndefined();
+	});
+
+	it("keeps the handoff longer than an MCP access token lives", () => {
+		expect(HANDOFF_TTL_MS).toBeGreaterThan(ACCESS_TOKEN_TTL_SECONDS * 1000);
 	});
 
 	it("keeps a pair findable for longer than an MCP access token lives", async () => {

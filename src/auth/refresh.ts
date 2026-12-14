@@ -41,13 +41,19 @@ import { GitHubUnavailable, type UserTokenSet, refreshUserToken } from "./user-o
 const DEFAULT_RETRY_AFTER_SECONDS = 5;
 
 /**
- * How long a finished refresh's pair stays available to latecomers. Longer
- * than an MCP access token lives (an hour; see `ACCESS_TOKEN_TTL` in
- * src/index.ts), because an access token issued before the refresh carries
- * the old GitHub pair for its whole life, and `newerUserToken` looks here to
- * swap it for the new one when GitHub rejects the old.
+ * How long an MCP access token lives. Deliberately far shorter than the eight
+ * hours GitHub gives a user token; see src/index.ts. Defined here because the
+ * handoff below must outlast it.
  */
-const HANDOFF_TTL_MS = 70 * 60 * 1000;
+export const ACCESS_TOKEN_TTL_SECONDS = 60 * 60;
+
+/**
+ * How long a finished refresh's pair stays available to latecomers. Longer
+ * than an MCP access token lives, because an access token issued before the
+ * refresh carries the old GitHub pair for its whole life, and `newerUserToken`
+ * looks here to swap it for the new one when GitHub rejects the old.
+ */
+export const HANDOFF_TTL_MS = (ACCESS_TOKEN_TTL_SECONDS + 10 * 60) * 1000;
 
 /** A claim older than this with no pair is treated as abandoned. */
 const CLAIM_TIMEOUT_MS = 30 * 1000;
