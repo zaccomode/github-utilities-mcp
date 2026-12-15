@@ -14,9 +14,11 @@
  * with a key derived from the spent refresh token. Any other refresh holding
  * the same token finds the row, waits for the pair and returns it, so every
  * racer agrees on one pair and nobody revokes anything. The row outlives the
- * race by a little over an hour, which also covers a client retrying a refresh
+ * race by about an hour and a half, which also covers a client retrying a refresh
  * whose response it lost, and lets a request still holding the old pair find
- * the new one (see `newerUserToken`).
+ * the new one (see `newerUserToken`). The pair is sealed a second time under a
+ * one-way digest of the spent refresh token, so that an upload link, which
+ * holds that digest but never the token, can find it too (see `HandoffRef`).
  *
  * A refresh that takes over an abandoned claim cannot tell a dead grant from
  * one whose earlier claimer spent the token and saved the new pair into the
@@ -48,12 +50,20 @@ const DEFAULT_RETRY_AFTER_SECONDS = 5;
 export const ACCESS_TOKEN_TTL_SECONDS = 60 * 60;
 
 /**
+ * How long an upload link lives. Mirrors LINK_TTL_SECONDS in
+ * src/uploads/links.ts, which imports this module; a test keeps them equal.
+ */
+export const UPLOAD_LINK_TTL_SECONDS = 15 * 60;
+
+/**
  * How long a finished refresh's pair stays available to latecomers. Longer
  * than an MCP access token lives, because an access token issued before the
  * refresh carries the old GitHub pair for its whole life, and `newerUserToken`
- * looks here to swap it for the new one when GitHub rejects the old.
+ * looks here to swap it for the new one when GitHub rejects the old. An upload
+ * link made from such an access token just before it expires carries the old
+ * pair for the link's life on top, so that is added too.
  */
-export const HANDOFF_TTL_MS = (ACCESS_TOKEN_TTL_SECONDS + 10 * 60) * 1000;
+export const HANDOFF_TTL_MS = (ACCESS_TOKEN_TTL_SECONDS + UPLOAD_LINK_TTL_SECONDS + 10 * 60) * 1000;
 
 /** A claim older than this with no pair is treated as abandoned. */
 const CLAIM_TIMEOUT_MS = 30 * 1000;
@@ -77,6 +87,25 @@ const OUTCOME_UNKNOWN_TTL_MS = 2 * 60 * 1000;
 const MAX_HOPS = 5;
 
 const SEAL_INFO = "github-issues-mcp token refresh handoff v1";
+const LINK_SEAL_INFO = "github-issues-mcp token refresh handoff for links v1";
+
+/**
+ * What an upload link keeps so it can find a pair that replaced its token:
+ * the handoff row's id and the key to the copy of the pair sealed for links.
+ * Both are one-way digests of the refresh token, so the link never carries a
+ * refresh token, and the ref opens nothing once that handoff has lapsed.
+ */
+export interface HandoffRef {
+	id: string;
+	key: string;
+}
+
+export async function handoffRef(refreshToken: string): Promise<HandoffRef> {
+	return {
+		id: await rowId(refreshToken),
+		key: await sha256Hex(`github-issues-mcp handoff key ${refreshToken}`),
+	};
+}
 
 export interface RenewOptions {
 	/** How long to wait for a concurrent refresh to finish. */
@@ -226,6 +255,38 @@ export async function newerUserToken(
 	}
 }
 
+/**
+ * Like `newerUserToken`, for a holder of a `HandoffRef` but not the refresh
+ * token itself: an upload link. Read-only, and never calls GitHub.
+ */
+export async function handedOffUserToken(
+	env: AppEnv,
+	ref: HandoffRef,
+): Promise<UserTokenSet | undefined> {
+	try {
+		const row = await env.DB.prepare(
+			`SELECT link_sealed_tokens FROM token_refreshes WHERE id = ?1`,
+		)
+			.bind(ref.id)
+			.first<{ link_sealed_tokens: string | null }>();
+		if (!row?.link_sealed_tokens) {
+			return undefined;
+		}
+		const pair = JSON.parse(
+			await unsealString(
+				required(env, "GITHUB_CLIENT_SECRET"),
+				ref.key,
+				LINK_SEAL_INFO,
+				row.link_sealed_tokens,
+			),
+		) as UserTokenSet;
+		return typeof pair?.accessToken === "string" ? await latest(env, pair) : undefined;
+	} catch (error) {
+		console.error("Could not look up a handed-off user token:", error);
+		return undefined;
+	}
+}
+
 async function refreshAsClaimer(
 	env: AppEnv,
 	id: string,
@@ -281,11 +342,14 @@ async function refreshAsClaimer(
 	}
 
 	let sealed: string;
+	let linkSealed: string;
 	try {
-		sealed = await sealString(
-			required(env, "GITHUB_CLIENT_SECRET"),
-			refreshToken,
-			SEAL_INFO,
+		const secret = required(env, "GITHUB_CLIENT_SECRET");
+		sealed = await sealString(secret, refreshToken, SEAL_INFO, JSON.stringify(renewed));
+		linkSealed = await sealString(
+			secret,
+			(await handoffRef(refreshToken)).key,
+			LINK_SEAL_INFO,
 			JSON.stringify(renewed),
 		);
 	} catch (error) {
@@ -295,9 +359,10 @@ async function refreshAsClaimer(
 	for (let attempt = 1; attempt <= 2; attempt++) {
 		try {
 			await env.DB.prepare(
-				`UPDATE token_refreshes SET sealed_tokens = ?2, expires_at = ?3 WHERE id = ?1`,
+				`UPDATE token_refreshes SET sealed_tokens = ?2, link_sealed_tokens = ?4, expires_at = ?3
+				 WHERE id = ?1`,
 			)
-				.bind(id, sealed, Date.now() + HANDOFF_TTL_MS)
+				.bind(id, sealed, Date.now() + HANDOFF_TTL_MS, linkSealed)
 				.run();
 			break;
 		} catch (error) {

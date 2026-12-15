@@ -25,7 +25,7 @@ const source: TokenSource = {
 
 const ctx: ToolContext = {
 	env: env as unknown as AppEnv,
-	creds: { app: source, user: source, as: () => source },
+	creds: { app: source, user: source, as: () => source, userRefreshToken: () => "ghr_test" },
 	tenant: {
 		installationId: 1,
 		accountLogin: "acme",

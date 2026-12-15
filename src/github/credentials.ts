@@ -16,6 +16,12 @@ export interface Credentials {
 	readonly app: TokenSource;
 	readonly user: TokenSource;
 	as(actor: Actor): TokenSource;
+	/**
+	 * The refresh token paired with the user token `user` currently returns.
+	 * Never spent by anything outside tokenExchangeCallback; an upload link
+	 * keeps it only to find a pair a refresh elsewhere has left behind.
+	 */
+	userRefreshToken(): string;
 }
 
 export function createCredentials(
@@ -62,6 +68,9 @@ export function createCredentials(
 		user,
 		as(actor) {
 			return actor === "app" ? app : user;
+		},
+		userRefreshToken() {
+			return userTokens.refreshToken;
 		},
 	};
 }

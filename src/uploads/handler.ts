@@ -11,8 +11,11 @@
  * what to do next.
  */
 
+import { waitUntil } from "cloudflare:workers";
 import { installationTokenSource } from "../auth/installation";
 import { grantIsActive } from "../auth/props";
+import { handedOffUserToken, newerUserToken } from "../auth/refresh";
+import type { UserTokenSet } from "../auth/user-oauth";
 import { installationStatus } from "../db/tenants";
 import type { AppEnv } from "../env";
 import { GitHubError, ISSUE_422_HINT, type TokenSource } from "../github/client";
@@ -20,7 +23,13 @@ import { compactReleaseAsset } from "../shape";
 import { scrub } from "../tools/common";
 import { getMutableRelease } from "../github/releases";
 import { isContentType, uploadAsset } from "./assets";
-import { type ClaimedUploadLink, UPLOAD_PATH_PREFIX, claimUploadLink, uploadLinkId } from "./links";
+import {
+	type ClaimedUploadLink,
+	UPLOAD_PATH_PREFIX,
+	claimUploadLink,
+	sweepUploadLinks,
+	uploadLinkId,
+} from "./links";
 
 /**
  * Cloudflare refuses request bodies over 100 MB on the Free and Pro plans
@@ -122,6 +131,9 @@ async function receive(request: Request, env: AppEnv): Promise<Response> {
 	}
 
 	const claim = await claimUploadLink(env, secret);
+	// Sweeping here as well as when a link is made means a link left unused
+	// loses its sealed tokens on the next upload, not only on the next link.
+	waitUntil(sweepUploadLinks(env));
 	if (!claim.ok) {
 		const why = {
 			unknown: [404, "This upload link does not exist."],
@@ -160,7 +172,7 @@ async function receive(request: Request, env: AppEnv): Promise<Response> {
 		});
 	}
 
-	const creds = sourceFor(env, link);
+	const creds = uploadTokenSource(env, link);
 	const where = `${link.owner}/${link.repo}`;
 
 	try {
@@ -201,7 +213,7 @@ function botLogin(env: AppEnv): string {
 	return `${env.GITHUB_APP_SLUG}[bot]`;
 }
 
-function sourceFor(env: AppEnv, link: ClaimedUploadLink): TokenSource {
+export function uploadTokenSource(env: AppEnv, link: ClaimedUploadLink): TokenSource {
 	if (link.actor === "app") {
 		return installationTokenSource(
 			env,
@@ -210,7 +222,9 @@ function sourceFor(env: AppEnv, link: ClaimedUploadLink): TokenSource {
 		);
 	}
 
-	const token = link.userToken!;
+	let token = link.userToken!;
+	let tokens: UserTokenSet | undefined;
+	const handoff = link.userHandoff;
 	return {
 		kind: "user",
 		label: `the GitHub account @${link.userLogin}`,
@@ -219,8 +233,22 @@ function sourceFor(env: AppEnv, link: ClaimedUploadLink): TokenSource {
 		},
 		// As everywhere else, a user token is never refreshed outside
 		// tokenExchangeCallback; see TokenSource.renew in src/github/client.ts.
+		// But another session sharing the grant may have refreshed it since the
+		// link was made, and GitHub may have revoked the token sealed in the
+		// link. Picking up the pair that refresh left behind spends nothing.
+		// Links made before the handoff ref was sealed in cannot do this.
 		async renew() {
-			return null;
+			const newer = tokens
+				? await newerUserToken(env, tokens)
+				: handoff
+					? await handedOffUserToken(env, handoff)
+					: undefined;
+			if (!newer || newer.accessToken === token) {
+				return null;
+			}
+			tokens = newer;
+			token = newer.accessToken;
+			return token;
 		},
 	};
 }

@@ -1,6 +1,8 @@
 import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppEnv } from "../src/env";
+import { handoffRef } from "../src/auth/refresh";
+import { unsealString } from "../src/auth/crypto";
 import { handleUpload } from "../src/uploads/handler";
 import {
 	LINK_TTL_SECONDS,
@@ -20,6 +22,7 @@ const link = (overrides: Partial<NewUploadLink> = {}): NewUploadLink => ({
 	actor: "user",
 	userLogin: "octocat",
 	userToken: "ghu_secret_token",
+	userRefreshToken: "ghr_secret_refresh",
 	owner: "acme",
 	repo: "widgets",
 	releaseId: 42,
@@ -48,6 +51,7 @@ describe("upload links", () => {
 		const stored = await rowFor(secret);
 		expect(stored?.sealed_token).toBeTypeOf("string");
 		expect(String(stored?.sealed_token)).not.toContain("ghu_secret_token");
+		expect(JSON.stringify(stored)).not.toContain("ghr_secret_refresh");
 		expect(stored?.grant_user_id).toBe("gh-1-inst-2");
 		expect(stored?.grant_id).toBe("grant-1");
 
@@ -64,15 +68,57 @@ describe("upload links", () => {
 			},
 		});
 
+		// Only digests of the refresh token travel with the link, never the token.
+		expect(claim.ok && claim.link.userHandoff).toEqual(await handoffRef("ghr_secret_refresh"));
+		expect(JSON.stringify(claim)).not.toContain("ghr_secret_refresh");
+
 		// Cleared as soon as it is claimed, not when the row is swept a day later.
 		expect((await rowFor(secret))?.sealed_token).toBeNull();
 		expect(await claimUploadLink(appEnv, secret)).toEqual({ ok: false, reason: "used" });
 	});
 
+	it("still claims a link that sealed only the bare access token", async () => {
+		const { secret } = await createUploadLink(appEnv, link());
+		const { sealString } = await import("../src/auth/crypto");
+		const legacy = await sealString(
+			appEnv.GITHUB_CLIENT_SECRET,
+			secret,
+			"github-issues-mcp upload link token seal v2",
+			"ghu_legacy_token",
+		);
+		await env.DB.prepare(`UPDATE upload_links SET sealed_token = ?2 WHERE id = ?1`)
+			.bind(await uploadLinkId(secret), legacy)
+			.run();
+
+		const claim = await claimUploadLink(appEnv, secret);
+		expect(claim.ok && claim.link.userToken).toBe("ghu_legacy_token");
+		expect(claim.ok && claim.link.userHandoff).toBeUndefined();
+	});
+
+	it("cannot be read as a bare token by a Worker from before the change", async () => {
+		const { secret } = await createUploadLink(appEnv, link());
+		const sealed = String((await rowFor(secret))?.sealed_token);
+		await expect(
+			unsealString(
+				appEnv.GITHUB_CLIENT_SECRET,
+				secret,
+				"github-issues-mcp upload link token seal v2",
+				sealed,
+			),
+		).rejects.toThrow();
+	});
+
+	it("seals no handoff when there is no refresh token", async () => {
+		const { secret } = await createUploadLink(appEnv, link({ userRefreshToken: undefined }));
+		const claim = await claimUploadLink(appEnv, secret);
+		expect(claim.ok && claim.link.userToken).toBe("ghu_secret_token");
+		expect(claim.ok && claim.link.userHandoff).toBeUndefined();
+	});
+
 	it("stores no token for a link acting as the app", async () => {
 		const { secret } = await createUploadLink(
 			appEnv,
-			link({ actor: "app", userToken: undefined }),
+			link({ actor: "app", userToken: undefined, userRefreshToken: undefined }),
 		);
 		expect((await rowFor(secret))?.sealed_token).toBeNull();
 		const claim = await claimUploadLink(appEnv, secret);
