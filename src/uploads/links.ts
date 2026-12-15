@@ -18,6 +18,13 @@
  * The sealed token is cleared as soon as the link is claimed, and from every
  * row once its link has expired.
  *
+ * The user's refresh token is sealed alongside, under the same key. The upload
+ * never spends it: it is only the key to the handoff a refresh elsewhere
+ * leaves behind (see `newerUserToken` in src/auth/refresh.ts), so a link whose
+ * token GitHub has revoked since can pick up the grant's newer one. Like the
+ * access token, it cannot be recovered without both the link's secret and the
+ * Worker secret, and is cleared on claim.
+ *
  * Each link also names the OAuth grant that made it. The upload handler
  * refuses a link whose grant has been revoked since, so disconnecting the
  * connector stops its links working too.
@@ -44,6 +51,8 @@ export interface NewUploadLink {
 	userLogin: string;
 	/** Required when `actor` is "user": the token the upload will run as. */
 	userToken?: string;
+	/** The refresh token paired with `userToken`, when there is one. */
+	userRefreshToken?: string;
 	owner: string;
 	repo: string;
 	releaseId: number;
@@ -61,6 +70,11 @@ export interface ClaimedUploadLink {
 	userLogin: string;
 	/** Unsealed; present only when `actor` is "user". */
 	userToken?: string;
+	/**
+	 * Unsealed; the refresh token paired with `userToken`. Missing on links
+	 * made before it was sealed in, or when GitHub issued none.
+	 */
+	userRefreshToken?: string;
 	owner: string;
 	repo: string;
 	releaseId: number;
@@ -102,7 +116,17 @@ export async function createUploadLink(
 	const secret = randomToken();
 	const now = Math.floor(Date.now() / 1000);
 	const expiresAt = now + LINK_TTL_SECONDS;
-	const sealed = link.actor === "user" ? await seal(env, secret, link.userToken!) : null;
+	const sealed =
+		link.actor === "user"
+			? await seal(
+					env,
+					secret,
+					JSON.stringify({
+						accessToken: link.userToken!,
+						refreshToken: link.userRefreshToken || undefined,
+					} satisfies SealedTokens),
+				)
+			: null;
 	const id = await uploadLinkId(secret);
 
 	await env.DB.prepare(
@@ -169,10 +193,10 @@ export async function claimUploadLink(env: AppEnv, secret: string): Promise<Clai
 		return { ok: false, reason: existing.used_at !== null ? "used" : "expired" };
 	}
 
-	let userToken: string | undefined;
+	let tokens: SealedTokens | undefined;
 	if (row.sealed_token) {
 		try {
-			userToken = await unseal(env, secret, row.sealed_token);
+			tokens = parseSealed(await unseal(env, secret, row.sealed_token));
 		} catch {
 			// Sealed under a key this Worker no longer derives: the link predates
 			// a change of GITHUB_CLIENT_SECRET, or of the sealing scheme.
@@ -183,7 +207,7 @@ export async function claimUploadLink(env: AppEnv, secret: string): Promise<Clai
 				.bind(id)
 				.run();
 		}
-		if (userToken === undefined) {
+		if (tokens === undefined) {
 			return { ok: false, reason: "unreadable" };
 		}
 	}
@@ -199,7 +223,8 @@ export async function claimUploadLink(env: AppEnv, secret: string): Promise<Clai
 			accountLogin: row.account_login,
 			actor: row.actor,
 			userLogin: row.user_login,
-			userToken,
+			userToken: tokens?.accessToken,
+			userRefreshToken: tokens?.refreshToken,
 			owner: row.owner,
 			repo: row.repo,
 			releaseId: row.release_id,
@@ -234,6 +259,37 @@ export async function sweepUploadLinks(env: AppEnv): Promise<void> {
 }
 
 // ----------------------------------------------------------------- crypto
+
+/** What a link acting as the user seals. */
+interface SealedTokens {
+	accessToken: string;
+	refreshToken?: string;
+}
+
+/**
+ * Links made before the refresh token was sealed in hold the bare access
+ * token. A GitHub token never starts with "{", so the two cannot be confused.
+ */
+function parseSealed(plaintext: string): SealedTokens | undefined {
+	if (!plaintext.startsWith("{")) {
+		return plaintext ? { accessToken: plaintext } : undefined;
+	}
+	try {
+		const parsed = JSON.parse(plaintext) as Partial<SealedTokens> | null;
+		if (typeof parsed?.accessToken !== "string" || !parsed.accessToken) {
+			return undefined;
+		}
+		return {
+			accessToken: parsed.accessToken,
+			refreshToken:
+				typeof parsed.refreshToken === "string" && parsed.refreshToken
+					? parsed.refreshToken
+					: undefined,
+		};
+	} catch {
+		return undefined;
+	}
+}
 
 /** A link's id: the hex SHA-256 of its secret. Not secret; it names the row. */
 export function uploadLinkId(secret: string): Promise<string> {

@@ -32,7 +32,12 @@ describe("the MCP endpoint", () => {
 	) {
 		const server = createGitHubIssuesServer({
 			env: env as unknown as AppEnv,
-			creds: { app: source, user: source, as: () => source },
+			creds: {
+				app: source,
+				user: source,
+				as: () => source,
+				userRefreshToken: () => "ghr_test",
+			},
 			tenant: {
 				installationId: 1,
 				accountLogin: "acme",

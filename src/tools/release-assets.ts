@@ -124,6 +124,7 @@ export function registerReleaseAssetTools(register: Register, ctx: ToolContext) 
 				actor: a.act_as,
 				userLogin: ctx.tenant.login,
 				userToken: a.act_as === "user" ? await ctx.creds.user.token() : undefined,
+				userRefreshToken: a.act_as === "user" ? ctx.creds.userRefreshToken() : undefined,
 				owner: a.owner,
 				repo: a.repo,
 				releaseId: a.release_id,

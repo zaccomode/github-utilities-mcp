@@ -9,6 +9,8 @@ import {
 	renewUserToken,
 } from "../src/auth/refresh";
 import { createCredentials } from "../src/github/credentials";
+import { uploadTokenSource } from "../src/uploads/handler";
+import type { ClaimedUploadLink } from "../src/uploads/links";
 import {
 	DEFAULT_RETRY_AFTER_SECONDS,
 	MAX_RETRY_AFTER_SECONDS,
@@ -637,6 +639,57 @@ describe("the user token source", () => {
 		expect(await user.renew()).toBeNull();
 		expect(githubCalls).toEqual([]);
 		expect(unspent.has("source-2")).toBe(true);
+	});
+
+	it("gives an upload link the refresh token paired with its current token", async () => {
+		unspent.add("source-3");
+		const renewed = await renewUserToken(appEnv, pair("source-3"));
+		const creds = createCredentials(appEnv, props(pair("source-3")), "app[bot]");
+		expect(creds.userRefreshToken()).toBe("source-3");
+		await creds.user.renew();
+		expect(creds.userRefreshToken()).toBe(renewed.refreshToken);
+	});
+});
+
+describe("an upload link's user token source", () => {
+	const link = (overrides: Partial<ClaimedUploadLink> = {}): ClaimedUploadLink => ({
+		installationId: 2,
+		accountLogin: "acme",
+		actor: "user",
+		userLogin: "octocat",
+		userToken: "old-access",
+		owner: "acme",
+		repo: "widgets",
+		releaseId: 42,
+		name: "app.zip",
+		contentType: "application/zip",
+		...overrides,
+	});
+
+	it("picks up a pair another session refreshed after the link was made", async () => {
+		unspent.add("upload-1");
+		const source = uploadTokenSource(appEnv, link({ userRefreshToken: "upload-1" }));
+		const renewed = await renewUserToken(appEnv, pair("upload-1"));
+		githubCalls = [];
+
+		expect(await source.token()).toBe("old-access");
+		expect(await source.renew()).toBe(renewed.accessToken);
+		expect(await source.token()).toBe(renewed.accessToken);
+		expect(githubCalls).toEqual([]);
+	});
+
+	it("never refreshes the token itself", async () => {
+		unspent.add("upload-2");
+		const source = uploadTokenSource(appEnv, link({ userRefreshToken: "upload-2" }));
+		expect(await source.renew()).toBeNull();
+		expect(githubCalls).toEqual([]);
+		expect(unspent.has("upload-2")).toBe(true);
+	});
+
+	it("gives up on a link made before the refresh token was sealed in", async () => {
+		const source = uploadTokenSource(appEnv, link());
+		expect(await source.renew()).toBeNull();
+		expect(githubCalls).toEqual([]);
 	});
 });
 

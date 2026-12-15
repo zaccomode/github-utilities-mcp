@@ -13,6 +13,8 @@
 
 import { installationTokenSource } from "../auth/installation";
 import { grantIsActive } from "../auth/props";
+import { newerUserToken } from "../auth/refresh";
+import type { UserTokenSet } from "../auth/user-oauth";
 import { installationStatus } from "../db/tenants";
 import type { AppEnv } from "../env";
 import { GitHubError, ISSUE_422_HINT, type TokenSource } from "../github/client";
@@ -160,7 +162,7 @@ async function receive(request: Request, env: AppEnv): Promise<Response> {
 		});
 	}
 
-	const creds = sourceFor(env, link);
+	const creds = uploadTokenSource(env, link);
 	const where = `${link.owner}/${link.repo}`;
 
 	try {
@@ -201,7 +203,7 @@ function botLogin(env: AppEnv): string {
 	return `${env.GITHUB_APP_SLUG}[bot]`;
 }
 
-function sourceFor(env: AppEnv, link: ClaimedUploadLink): TokenSource {
+export function uploadTokenSource(env: AppEnv, link: ClaimedUploadLink): TokenSource {
 	if (link.actor === "app") {
 		return installationTokenSource(
 			env,
@@ -210,17 +212,32 @@ function sourceFor(env: AppEnv, link: ClaimedUploadLink): TokenSource {
 		);
 	}
 
-	const token = link.userToken!;
+	let tokens: UserTokenSet = {
+		accessToken: link.userToken!,
+		refreshToken: link.userRefreshToken ?? "",
+		// Unknown here, and unused by newerUserToken.
+		expiresAt: 0,
+		refreshExpiresAt: 0,
+	};
 	return {
 		kind: "user",
 		label: `the GitHub account @${link.userLogin}`,
 		async token() {
-			return token;
+			return tokens.accessToken;
 		},
 		// As everywhere else, a user token is never refreshed outside
 		// tokenExchangeCallback; see TokenSource.renew in src/github/client.ts.
+		// But another session sharing the grant may have refreshed it since the
+		// link was made, and GitHub may have revoked the token sealed in the
+		// link. Picking up the pair that refresh left behind spends nothing.
+		// Links made before the refresh token was sealed in cannot do this.
 		async renew() {
-			return null;
+			const newer = await newerUserToken(env, tokens);
+			if (!newer) {
+				return null;
+			}
+			tokens = newer;
+			return newer.accessToken;
 		},
 	};
 }
