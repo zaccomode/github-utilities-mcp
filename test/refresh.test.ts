@@ -4,13 +4,15 @@ import type { AppEnv } from "../src/env";
 import {
 	ACCESS_TOKEN_TTL_SECONDS,
 	HANDOFF_TTL_MS,
+	UPLOAD_LINK_TTL_SECONDS,
+	handoffRef,
 	RefreshInProgress,
 	newerUserToken,
 	renewUserToken,
 } from "../src/auth/refresh";
 import { createCredentials } from "../src/github/credentials";
 import { uploadTokenSource } from "../src/uploads/handler";
-import type { ClaimedUploadLink } from "../src/uploads/links";
+import { LINK_TTL_SECONDS, type ClaimedUploadLink } from "../src/uploads/links";
 import {
 	DEFAULT_RETRY_AFTER_SECONDS,
 	MAX_RETRY_AFTER_SECONDS,
@@ -585,6 +587,24 @@ describe("newerUserToken", () => {
 		expect(await newerUserToken(appEnv, pair("newer-chain"))).toEqual(third);
 	});
 
+	it("still opens a pair sealed under the refresh token itself by an older Worker", async () => {
+		const { sealString } = await import("../src/auth/crypto");
+		const newer = { ...pair("legacy-1+"), accessToken: "access-legacy" };
+		const sealed = await sealString(
+			appEnv.GITHUB_CLIENT_SECRET,
+			"legacy-1",
+			"github-issues-mcp token refresh handoff v1",
+			JSON.stringify(newer),
+		);
+		await appEnv.DB.prepare(
+			`INSERT INTO token_refreshes (id, sealed_tokens, claimed_at, expires_at)
+			 VALUES (?1, ?2, ?3, ?4)`,
+		)
+			.bind(await rowIdFor("legacy-1"), sealed, Date.now(), Date.now() + 60_000)
+			.run();
+		expect(await newerUserToken(appEnv, pair("legacy-1"))).toEqual(newer);
+	});
+
 	it("finds nothing when the pair has not been refreshed", async () => {
 		expect(await newerUserToken(appEnv, pair("never-refreshed"))).toBeUndefined();
 		expect(await newerUserToken(appEnv, { ...pair(""), refreshToken: "" })).toBeUndefined();
@@ -668,7 +688,10 @@ describe("an upload link's user token source", () => {
 
 	it("picks up a pair another session refreshed after the link was made", async () => {
 		unspent.add("upload-1");
-		const source = uploadTokenSource(appEnv, link({ userRefreshToken: "upload-1" }));
+		const source = uploadTokenSource(
+			appEnv,
+			link({ userHandoff: await handoffRef("upload-1") }),
+		);
 		const renewed = await renewUserToken(appEnv, pair("upload-1"));
 		githubCalls = [];
 
@@ -680,10 +703,33 @@ describe("an upload link's user token source", () => {
 
 	it("never refreshes the token itself", async () => {
 		unspent.add("upload-2");
-		const source = uploadTokenSource(appEnv, link({ userRefreshToken: "upload-2" }));
+		const source = uploadTokenSource(
+			appEnv,
+			link({ userHandoff: await handoffRef("upload-2") }),
+		);
 		expect(await source.renew()).toBeNull();
 		expect(githubCalls).toEqual([]);
 		expect(unspent.has("upload-2")).toBe(true);
+	});
+
+	it("follows a pair that was itself refreshed again", async () => {
+		unspent.add("upload-chain");
+		const source = uploadTokenSource(
+			appEnv,
+			link({ userHandoff: await handoffRef("upload-chain") }),
+		);
+		const second = await renewUserToken(appEnv, pair("upload-chain"));
+		const third = await renewUserToken(appEnv, second);
+		expect(await source.renew()).toBe(third.accessToken);
+		// Nothing newer than what it holds now.
+		expect(await source.renew()).toBeNull();
+	});
+
+	it("keeps the handoff for as long as a link made from a stale token can wait", () => {
+		expect(UPLOAD_LINK_TTL_SECONDS).toBe(LINK_TTL_SECONDS);
+		expect(HANDOFF_TTL_MS).toBeGreaterThan(
+			(ACCESS_TOKEN_TTL_SECONDS + LINK_TTL_SECONDS) * 1000,
+		);
 	});
 
 	it("gives up on a link made before the refresh token was sealed in", async () => {

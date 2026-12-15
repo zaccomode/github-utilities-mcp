@@ -14,7 +14,7 @@
  * with a key derived from the spent refresh token. Any other refresh holding
  * the same token finds the row, waits for the pair and returns it, so every
  * racer agrees on one pair and nobody revokes anything. The row outlives the
- * race by a little over an hour, which also covers a client retrying a refresh
+ * race by about an hour and a half, which also covers a client retrying a refresh
  * whose response it lost, and lets a request still holding the old pair find
  * the new one (see `newerUserToken`).
  *
@@ -48,12 +48,20 @@ const DEFAULT_RETRY_AFTER_SECONDS = 5;
 export const ACCESS_TOKEN_TTL_SECONDS = 60 * 60;
 
 /**
+ * How long an upload link lives. Mirrors LINK_TTL_SECONDS in
+ * src/uploads/links.ts, which imports this module; a test keeps them equal.
+ */
+export const UPLOAD_LINK_TTL_SECONDS = 15 * 60;
+
+/**
  * How long a finished refresh's pair stays available to latecomers. Longer
  * than an MCP access token lives, because an access token issued before the
  * refresh carries the old GitHub pair for its whole life, and `newerUserToken`
- * looks here to swap it for the new one when GitHub rejects the old.
+ * looks here to swap it for the new one when GitHub rejects the old. An upload
+ * link made from such an access token just before it expires carries the old
+ * pair for the link's life on top, so that is added too.
  */
-export const HANDOFF_TTL_MS = (ACCESS_TOKEN_TTL_SECONDS + 10 * 60) * 1000;
+export const HANDOFF_TTL_MS = (ACCESS_TOKEN_TTL_SECONDS + UPLOAD_LINK_TTL_SECONDS + 10 * 60) * 1000;
 
 /** A claim older than this with no pair is treated as abandoned. */
 const CLAIM_TIMEOUT_MS = 30 * 1000;
@@ -76,7 +84,31 @@ const OUTCOME_UNKNOWN_TTL_MS = 2 * 60 * 1000;
 /** How many spent tokens are followed when a pair has itself been refreshed. */
 const MAX_HOPS = 5;
 
-const SEAL_INFO = "github-issues-mcp token refresh handoff v1";
+/**
+ * Pairs are sealed under `HandoffRef.key`, a one-way digest of the spent
+ * refresh token, rather than the token itself, so that an upload link can
+ * carry the means to open a handoff without carrying a refresh token. Rows
+ * sealed under the token itself (v1) are still opened while they live.
+ */
+const SEAL_INFO = "github-issues-mcp token refresh handoff v2";
+const LEGACY_SEAL_INFO = "github-issues-mcp token refresh handoff v1";
+
+/**
+ * Where a refresh of one refresh token leaves its pair, and the key to open
+ * it. Both are one-way digests of the refresh token: holding them reveals
+ * nothing but the pair a refresh has already left, and only while it lasts.
+ */
+export interface HandoffRef {
+	id: string;
+	key: string;
+}
+
+export async function handoffRef(refreshToken: string): Promise<HandoffRef> {
+	return {
+		id: await rowId(refreshToken),
+		key: await sha256Hex(`github-issues-mcp handoff key ${refreshToken}`),
+	};
+}
 
 export interface RenewOptions {
 	/** How long to wait for a concurrent refresh to finish. */
@@ -177,7 +209,12 @@ export async function renewUserToken(
 				break;
 			}
 			if (row.sealed_tokens) {
-				const pair = await open(env, refreshToken, row.sealed_tokens);
+				const pair = await open(
+					env,
+					await handoffRef(refreshToken),
+					row.sealed_tokens,
+					refreshToken,
+				);
 				if (pair) {
 					return latest(env, pair);
 				}
@@ -222,6 +259,26 @@ export async function newerUserToken(
 			: undefined;
 	} catch (error) {
 		console.error("Could not look up a newer user token:", error);
+		return undefined;
+	}
+}
+
+/**
+ * Like `newerUserToken`, for a holder of a `HandoffRef` but not the refresh
+ * token itself: an upload link. Read-only, and never calls GitHub.
+ */
+export async function handedOffUserToken(
+	env: AppEnv,
+	ref: HandoffRef,
+): Promise<UserTokenSet | undefined> {
+	try {
+		const row = await env.DB.prepare(`SELECT sealed_tokens FROM token_refreshes WHERE id = ?1`)
+			.bind(ref.id)
+			.first<{ sealed_tokens: string | null }>();
+		const pair = row?.sealed_tokens ? await open(env, ref, row.sealed_tokens) : undefined;
+		return pair ? await latest(env, pair) : undefined;
+	} catch (error) {
+		console.error("Could not look up a handed-off user token:", error);
 		return undefined;
 	}
 }
@@ -284,7 +341,7 @@ async function refreshAsClaimer(
 	try {
 		sealed = await sealString(
 			required(env, "GITHUB_CLIENT_SECRET"),
-			refreshToken,
+			(await handoffRef(refreshToken)).key,
 			SEAL_INFO,
 			JSON.stringify(renewed),
 		);
@@ -402,11 +459,12 @@ async function claim(env: AppEnv, id: string): Promise<"fresh" | "takeover" | fa
 async function latest(env: AppEnv, pair: UserTokenSet): Promise<UserTokenSet> {
 	let newest = pair;
 	for (let hop = 0; hop < MAX_HOPS && newest.refreshToken; hop++) {
+		const ref = await handoffRef(newest.refreshToken);
 		const row = await env.DB.prepare(`SELECT sealed_tokens FROM token_refreshes WHERE id = ?1`)
-			.bind(await rowId(newest.refreshToken))
+			.bind(ref.id)
 			.first<{ sealed_tokens: string | null }>();
 		const next = row?.sealed_tokens
-			? await open(env, newest.refreshToken, row.sealed_tokens)
+			? await open(env, ref, row.sealed_tokens, newest.refreshToken)
 			: undefined;
 		if (!next) {
 			break;
@@ -416,24 +474,34 @@ async function latest(env: AppEnv, pair: UserTokenSet): Promise<UserTokenSet> {
 	return newest;
 }
 
+/**
+ * Opens a handoff. `refreshToken`, when the caller holds it, also opens a row
+ * sealed under the token itself by a Worker from before `HandoffRef.key`.
+ */
 async function open(
 	env: AppEnv,
-	refreshToken: string,
+	ref: HandoffRef,
 	sealed: string,
+	refreshToken?: string,
 ): Promise<UserTokenSet | undefined> {
-	try {
-		const pair = JSON.parse(
-			await unsealString(
-				required(env, "GITHUB_CLIENT_SECRET"),
-				refreshToken,
-				SEAL_INFO,
-				sealed,
-			),
-		) as UserTokenSet;
-		return typeof pair?.accessToken === "string" ? pair : undefined;
-	} catch {
-		return undefined;
+	const secret = required(env, "GITHUB_CLIENT_SECRET");
+	const attempts: Array<[string, string]> = [[ref.key, SEAL_INFO]];
+	if (refreshToken) {
+		attempts.push([refreshToken, LEGACY_SEAL_INFO]);
 	}
+	for (const [material, info] of attempts) {
+		try {
+			const pair = JSON.parse(
+				await unsealString(secret, material, info, sealed),
+			) as UserTokenSet;
+			if (typeof pair?.accessToken === "string") {
+				return pair;
+			}
+		} catch {
+			// Wrong key for this row; try the next.
+		}
+	}
+	return undefined;
 }
 
 function rowId(refreshToken: string): Promise<string> {

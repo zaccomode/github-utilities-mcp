@@ -14,7 +14,8 @@
  *   secret. See src/uploads/links.ts.
  * - A refreshed GitHub token pair is handed to a concurrent refresh of the same
  *   grant sealed under a key derived from the refresh token it replaced, which
- *   only that grant's props hold. See src/auth/refresh.ts.
+ *   only that grant's props hold, and the upload links that grant made while
+ *   that token was current. See src/auth/refresh.ts.
  */
 
 export function base64ToBytes(value: string): Uint8Array {

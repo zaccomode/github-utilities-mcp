@@ -18,12 +18,11 @@
  * The sealed token is cleared as soon as the link is claimed, and from every
  * row once its link has expired.
  *
- * The user's refresh token is sealed alongside, under the same key. The upload
- * never spends it: it is only the key to the handoff a refresh elsewhere
- * leaves behind (see `newerUserToken` in src/auth/refresh.ts), so a link whose
- * token GitHub has revoked since can pick up the grant's newer one. Like the
- * access token, it cannot be recovered without both the link's secret and the
- * Worker secret, and is cleared on claim.
+ * Sealed alongside it is a `HandoffRef`: one-way digests of the user's refresh
+ * token that find and open the pair a refresh elsewhere leaves behind (see
+ * src/auth/refresh.ts), so a link whose token GitHub has revoked since can
+ * pick up the grant's newer one. The refresh token itself is never stored, and
+ * the ref opens nothing once that handoff has lapsed.
  *
  * Each link also names the OAuth grant that made it. The upload handler
  * refuses a link whose grant has been revoked since, so disconnecting the
@@ -32,11 +31,12 @@
 
 import { type GrantRef } from "../auth/props";
 import { randomToken, sealString, sha256Hex, unsealString } from "../auth/crypto";
+import { type HandoffRef, UPLOAD_LINK_TTL_SECONDS, handoffRef } from "../auth/refresh";
 import { type AppEnv, required } from "../env";
 import type { Actor } from "../github/client";
 
 /** Long enough to run a build and send it; the clock stops when the upload starts. */
-export const LINK_TTL_SECONDS = 15 * 60;
+export const LINK_TTL_SECONDS = UPLOAD_LINK_TTL_SECONDS;
 
 /** Expired rows are kept this long after expiry, then swept. */
 const SWEEP_AFTER_SECONDS = 24 * 60 * 60;
@@ -51,7 +51,10 @@ export interface NewUploadLink {
 	userLogin: string;
 	/** Required when `actor` is "user": the token the upload will run as. */
 	userToken?: string;
-	/** The refresh token paired with `userToken`, when there is one. */
+	/**
+	 * The refresh token paired with `userToken`, when there is one. Not stored:
+	 * only its `HandoffRef` is.
+	 */
 	userRefreshToken?: string;
 	owner: string;
 	repo: string;
@@ -71,10 +74,10 @@ export interface ClaimedUploadLink {
 	/** Unsealed; present only when `actor` is "user". */
 	userToken?: string;
 	/**
-	 * Unsealed; the refresh token paired with `userToken`. Missing on links
-	 * made before it was sealed in, or when GitHub issued none.
+	 * Unsealed; finds a pair that replaced `userToken`. Missing on links made
+	 * before it was sealed in, or when GitHub issued no refresh token.
 	 */
-	userRefreshToken?: string;
+	userHandoff?: HandoffRef;
 	owner: string;
 	repo: string;
 	releaseId: number;
@@ -123,7 +126,9 @@ export async function createUploadLink(
 					secret,
 					JSON.stringify({
 						accessToken: link.userToken!,
-						refreshToken: link.userRefreshToken || undefined,
+						handoff: link.userRefreshToken
+							? await handoffRef(link.userRefreshToken)
+							: undefined,
 					} satisfies SealedTokens),
 				)
 			: null;
@@ -196,7 +201,7 @@ export async function claimUploadLink(env: AppEnv, secret: string): Promise<Clai
 	let tokens: SealedTokens | undefined;
 	if (row.sealed_token) {
 		try {
-			tokens = parseSealed(await unseal(env, secret, row.sealed_token));
+			tokens = await unseal(env, secret, row.sealed_token);
 		} catch {
 			// Sealed under a key this Worker no longer derives: the link predates
 			// a change of GITHUB_CLIENT_SECRET, or of the sealing scheme.
@@ -224,7 +229,7 @@ export async function claimUploadLink(env: AppEnv, secret: string): Promise<Clai
 			actor: row.actor,
 			userLogin: row.user_login,
 			userToken: tokens?.accessToken,
-			userRefreshToken: tokens?.refreshToken,
+			userHandoff: tokens?.handoff,
 			owner: row.owner,
 			repo: row.repo,
 			releaseId: row.release_id,
@@ -263,27 +268,21 @@ export async function sweepUploadLinks(env: AppEnv): Promise<void> {
 /** What a link acting as the user seals. */
 interface SealedTokens {
 	accessToken: string;
-	refreshToken?: string;
+	handoff?: HandoffRef;
 }
 
-/**
- * Links made before the refresh token was sealed in hold the bare access
- * token. A GitHub token never starts with "{", so the two cannot be confused.
- */
 function parseSealed(plaintext: string): SealedTokens | undefined {
-	if (!plaintext.startsWith("{")) {
-		return plaintext ? { accessToken: plaintext } : undefined;
-	}
 	try {
 		const parsed = JSON.parse(plaintext) as Partial<SealedTokens> | null;
 		if (typeof parsed?.accessToken !== "string" || !parsed.accessToken) {
 			return undefined;
 		}
+		const handoff = parsed.handoff;
 		return {
 			accessToken: parsed.accessToken,
-			refreshToken:
-				typeof parsed.refreshToken === "string" && parsed.refreshToken
-					? parsed.refreshToken
+			handoff:
+				typeof handoff?.id === "string" && typeof handoff.key === "string"
+					? { id: handoff.id, key: handoff.key }
 					: undefined,
 		};
 	} catch {
@@ -304,12 +303,35 @@ export function uploadLinkId(secret: string): Promise<string> {
  * fifteen minutes. The info string keeps the key distinct from the SHA-256
  * used as the row id, which is stored in the clear.
  */
-const SEAL_INFO = "github-issues-mcp upload link token seal v2";
+const SEAL_INFO = "github-issues-mcp upload link token seal v3";
+
+/**
+ * v2 sealed the bare access token. A new label for the JSON of v3 means a
+ * Worker from before it reports a v3 link unreadable rather than sending the
+ * JSON to GitHub as a token, during a gradual deployment or a rollback.
+ */
+const LEGACY_SEAL_INFO = "github-issues-mcp upload link token seal v2";
 
 function seal(env: AppEnv, secret: string, plaintext: string): Promise<string> {
 	return sealString(required(env, "GITHUB_CLIENT_SECRET"), secret, SEAL_INFO, plaintext);
 }
 
-function unseal(env: AppEnv, secret: string, sealed: string): Promise<string> {
-	return unsealString(required(env, "GITHUB_CLIENT_SECRET"), secret, SEAL_INFO, sealed);
+/** Throws when neither the current nor the legacy key opens it. */
+async function unseal(env: AppEnv, secret: string, sealed: string): Promise<SealedTokens> {
+	const key = required(env, "GITHUB_CLIENT_SECRET");
+	let plaintext: string;
+	try {
+		plaintext = await unsealString(key, secret, SEAL_INFO, sealed);
+	} catch {
+		const token = await unsealString(key, secret, LEGACY_SEAL_INFO, sealed);
+		if (!token) {
+			throw new Error("Empty legacy token.");
+		}
+		return { accessToken: token };
+	}
+	const tokens = parseSealed(plaintext);
+	if (!tokens) {
+		throw new Error("Unreadable sealed tokens.");
+	}
+	return tokens;
 }
