@@ -587,22 +587,19 @@ describe("newerUserToken", () => {
 		expect(await newerUserToken(appEnv, pair("newer-chain"))).toEqual(third);
 	});
 
-	it("still opens a pair sealed under the refresh token itself by an older Worker", async () => {
-		const { sealString } = await import("../src/auth/crypto");
-		const newer = { ...pair("legacy-1+"), accessToken: "access-legacy" };
-		const sealed = await sealString(
-			appEnv.GITHUB_CLIENT_SECRET,
-			"legacy-1",
-			"github-issues-mcp token refresh handoff v1",
-			JSON.stringify(newer),
-		);
-		await appEnv.DB.prepare(
-			`INSERT INTO token_refreshes (id, sealed_tokens, claimed_at, expires_at)
-			 VALUES (?1, ?2, ?3, ?4)`,
+	it("never stores the refresh token where an upload link could open it", async () => {
+		unspent.add("link-copy");
+		await renewUserToken(appEnv, pair("link-copy"));
+		const row = await appEnv.DB.prepare(
+			`SELECT link_sealed_tokens FROM token_refreshes WHERE id = ?1`,
 		)
-			.bind(await rowIdFor("legacy-1"), sealed, Date.now(), Date.now() + 60_000)
-			.run();
-		expect(await newerUserToken(appEnv, pair("legacy-1"))).toEqual(newer);
+			.bind(await rowIdFor("link-copy"))
+			.first<{ link_sealed_tokens: string | null }>();
+		expect(row?.link_sealed_tokens).toBeTypeOf("string");
+		expect(row?.link_sealed_tokens).not.toContain("link-copy");
+		// The digests a link holds are not the token.
+		const ref = await handoffRef("link-copy");
+		expect(JSON.stringify(ref)).not.toContain("link-copy");
 	});
 
 	it("finds nothing when the pair has not been refreshed", async () => {
