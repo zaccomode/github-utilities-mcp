@@ -3,7 +3,7 @@ import { OAuthError, OAuthProvider } from "@cloudflare/workers-oauth-provider";
 import { createMcpHandler } from "agents/mcp/server";
 import { authorizeHandler } from "./auth/handler";
 import { type GrantProps, grantRefFromRequest, isGrantProps } from "./auth/props";
-import { RefreshInProgress, renewUserToken } from "./auth/refresh";
+import { ACCESS_TOKEN_TTL_SECONDS, RefreshInProgress, renewUserToken } from "./auth/refresh";
 import { ReauthorizationRequired } from "./auth/user-oauth";
 import { handleWebhook } from "./auth/webhook";
 import { installationStatus } from "./db/tenants";
@@ -33,13 +33,34 @@ export const MCP_HANDLER_OPTIONS = {
  * GitHub token pair. See the note on `TokenSource.renew` in github/client.ts for
  * why refreshing anywhere else would brick the grant.
  */
-const ACCESS_TOKEN_TTL = 60 * 60;
+const ACCESS_TOKEN_TTL = ACCESS_TOKEN_TTL_SECONDS;
 
 /** Under GitHub's ~6 month refresh window, so ours never outlives theirs. */
 const REFRESH_TOKEN_TTL = 150 * 24 * 60 * 60;
 
-/** Refresh a little early rather than racing the expiry boundary. */
-const REFRESH_SKEW_SECONDS = 30 * 60;
+/**
+ * Refresh the GitHub token once it has less than this left. It must exceed
+ * `ACCESS_TOKEN_TTL`: an MCP token issued without a refresh carries the
+ * current GitHub token for its whole life, so a smaller margin let an MCP
+ * token outlive the GitHub token inside it, and every call made with it in
+ * that window got a 401 from GitHub (#76).
+ */
+const REFRESH_SKEW_SECONDS = ACCESS_TOKEN_TTL + 15 * 60;
+
+/** The shortest MCP token lifetime the OAuth provider accepts. */
+const MIN_ACCESS_TOKEN_TTL = 60;
+
+/**
+ * An MCP token lifetime that ends before the GitHub token it carries expires,
+ * with a margin, so the client refreshes before GitHub starts refusing it.
+ */
+function accessTokenTtlFor(githubExpiresAt: number, now: number): number {
+	const remaining = Math.floor(githubExpiresAt - now - 5 * 60);
+	if (!Number.isFinite(remaining)) {
+		return ACCESS_TOKEN_TTL;
+	}
+	return Math.max(MIN_ACCESS_TOKEN_TTL, Math.min(ACCESS_TOKEN_TTL, remaining));
+}
 
 /**
  * Runs only for requests the OAuth provider has already authenticated, so the
@@ -144,9 +165,17 @@ function getProvider(env: AppEnv): OAuthProvider<AppEnv> {
 				return { accessTokenTTL: ACCESS_TOKEN_TTL, refreshTokenTTL: REFRESH_TOKEN_TTL };
 			}
 
+			// No refresh token means GitHub issued a token that never expires
+			// (the app has expiring user tokens turned off). `expiresAt` is then
+			// only a placeholder, and "renewing" would spend nothing but would
+			// fail with `bad_refresh_token` and revoke a working grant.
+			if (!current.user.refreshToken) {
+				return { accessTokenTTL: ACCESS_TOKEN_TTL };
+			}
+
 			const now = Math.floor(Date.now() / 1000);
 			if (current.user.expiresAt - now > REFRESH_SKEW_SECONDS) {
-				return { accessTokenTTL: ACCESS_TOKEN_TTL };
+				return { accessTokenTTL: accessTokenTtlFor(current.user.expiresAt, now) };
 			}
 
 			try {
@@ -155,7 +184,7 @@ function getProvider(env: AppEnv): OAuthProvider<AppEnv> {
 				const renewed = await renewUserToken(env, current.user, { defer: waitUntil });
 				return {
 					newProps: { ...current, user: renewed },
-					accessTokenTTL: ACCESS_TOKEN_TTL,
+					accessTokenTTL: accessTokenTtlFor(renewed.expiresAt, now),
 				};
 			} catch (error) {
 				// A spent or revoked refresh token, with no concurrent refresh

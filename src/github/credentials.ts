@@ -8,6 +8,7 @@
 
 import { installationTokenSource } from "../auth/installation";
 import type { GrantProps } from "../auth/props";
+import { newerUserToken } from "../auth/refresh";
 import type { AppEnv } from "../env";
 import type { Actor, TokenSource } from "./client";
 
@@ -31,17 +32,28 @@ export function createCredentials(
 		`the GitHub App (${appBotLogin}) installed on ${props.accountLogin}`,
 	);
 
+	let userTokens = props.user;
 	const user: TokenSource = {
 		kind: "user",
 		label: `your GitHub account (@${props.login})`,
 		async token() {
-			return props.user.accessToken;
+			return userTokens.accessToken;
 		},
-		// Deliberately never renewed here — see the note on TokenSource.renew in
-		// ./client.ts. Refreshing costs the refresh token, and an API request has
-		// nowhere to write the replacement back to.
+		// Never refreshes: see the note on TokenSource.renew in ./client.ts.
+		// Refreshing costs the refresh token, and an API request has nowhere to
+		// write the replacement back to. But another session sharing this grant
+		// may already have refreshed it, leaving the new pair behind, and this
+		// request's MCP access token still carries the old one. Picking that
+		// pair up spends nothing. It lasts only for this request, so each
+		// request on a stale MCP token pays one rejected call and a D1 read
+		// until the client refreshes, at most an hour.
 		async renew() {
-			return null;
+			const newer = await newerUserToken(env, userTokens);
+			if (!newer) {
+				return null;
+			}
+			userTokens = newer;
+			return newer.accessToken;
 		},
 	};
 

@@ -304,7 +304,9 @@ arrive together, the first claims a D1 row named after the SHA-256 of the
 refresh token it is about to spend. Any other refresh holding that token waits
 for the new pair instead of calling GitHub. The pair is stored encrypted with a
 key derived from the spent refresh token (only the grant holds it) and
-`GITHUB_CLIENT_SECRET`, and is deleted after ten minutes. A refresh that is
+`GITHUB_CLIENT_SECRET`, and is deleted after seventy minutes: a little longer
+than an MCP access token lives, so a request whose token still carries the old
+pair can swap it for the new one when GitHub rejects the old. A refresh that is
 still waiting after eight seconds gets `temporarily_unavailable`, which leaves
 the grant intact so the client can retry.
 

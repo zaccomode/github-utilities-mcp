@@ -31,7 +31,8 @@ export interface TokenSource {
 	 * held in the grant's `props`, and an API request has no way to write `props`
 	 * back — doing it here would spend the refresh token and then throw the
 	 * replacement away, bricking the grant. User refresh happens only in
-	 * `tokenExchangeCallback`; see src/index.ts.
+	 * `tokenExchangeCallback`; see src/index.ts. The user source's `renew` only
+	 * picks up a pair a refresh elsewhere has already produced.
 	 */
 	renew(): Promise<string | null>;
 }

@@ -42,7 +42,7 @@ async function pkce(): Promise<{ verifier: string; challenge: string }> {
 }
 
 /** Issues a grant whose GitHub token has already expired, and its MCP tokens. */
-async function grantDueForRenewal(refreshToken: string) {
+async function grantDueForRenewal(refreshToken: string, githubExpiresAt = 0) {
 	// Only the storage helpers are used, so the handlers here are never called.
 	const helpers = getOAuthApi(
 		{
@@ -75,7 +75,12 @@ async function grantDueForRenewal(refreshToken: string) {
 		installationId: 2,
 		accountLogin: "octo-org",
 		accountType: "Organization",
-		user: { accessToken: "old-access", expiresAt: 0, refreshToken, refreshExpiresAt: 0 },
+		user: {
+			accessToken: "old-access",
+			expiresAt: githubExpiresAt,
+			refreshToken,
+			refreshExpiresAt: 0,
+		},
 	};
 	const { redirectTo } = await helpers.completeAuthorization({
 		request,
@@ -215,5 +220,69 @@ describe("refreshing at the token endpoint", () => {
 		} else {
 			expect(String((outcome as Error).message)).toContain("incorrect");
 		}
+	});
+
+	it("renews a GitHub token that would expire while the new MCP token is still valid", async () => {
+		// 70 minutes left: more than the old 30-minute margin, less than the
+		// hour an MCP token lives. Not renewing here was #76.
+		const nowSeconds = Math.floor(Date.now() / 1000);
+		const grant = await grantDueForRenewal("gh-refresh-margin", nowSeconds + 70 * 60);
+		const calls: string[] = [];
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+			calls.push(String(input instanceof Request ? input.url : input));
+			return new Response(
+				JSON.stringify({
+					access_token: "new-access",
+					expires_in: 28_800,
+					refresh_token: "gh-refresh-margin+",
+					refresh_token_expires_in: 15_811_200,
+				}),
+				{ headers: { "Content-Type": "application/json" } },
+			);
+		});
+
+		const response = await post("/token", {
+			grant_type: "refresh_token",
+			refresh_token: grant.refreshToken,
+			client_id: grant.clientId,
+		});
+
+		expect(response.status).toBe(200);
+		expect(calls.filter((url) => url.endsWith("/login/oauth/access_token"))).toHaveLength(1);
+		const body = (await response.json()) as { expires_in: number };
+		expect(body.expires_in).toBe(60 * 60);
+	});
+
+	it("leaves a GitHub token with hours to spare alone", async () => {
+		const nowSeconds = Math.floor(Date.now() / 1000);
+		const grant = await grantDueForRenewal("gh-refresh-fresh", nowSeconds + 4 * 60 * 60);
+		const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+		const response = await post("/token", {
+			grant_type: "refresh_token",
+			refresh_token: grant.refreshToken,
+			client_id: grant.clientId,
+		});
+
+		expect(response.status).toBe(200);
+		expect(fetchSpy).not.toHaveBeenCalled();
+		const body = (await response.json()) as { expires_in: number };
+		expect(body.expires_in).toBe(60 * 60);
+	});
+
+	it("never renews a GitHub token that came without a refresh token", async () => {
+		// A non-expiring GitHub token: expiresAt is a placeholder that has
+		// passed, and there is nothing to refresh with.
+		const grant = await grantDueForRenewal("", 0);
+		const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+		const response = await post("/token", {
+			grant_type: "refresh_token",
+			refresh_token: grant.refreshToken,
+			client_id: grant.clientId,
+		});
+
+		expect(response.status).toBe(200);
+		expect(fetchSpy).not.toHaveBeenCalled();
 	});
 });

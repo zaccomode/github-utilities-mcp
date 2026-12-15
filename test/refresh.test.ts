@@ -1,7 +1,14 @@
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppEnv } from "../src/env";
-import { RefreshInProgress, renewUserToken } from "../src/auth/refresh";
+import {
+	ACCESS_TOKEN_TTL_SECONDS,
+	HANDOFF_TTL_MS,
+	RefreshInProgress,
+	newerUserToken,
+	renewUserToken,
+} from "../src/auth/refresh";
+import { createCredentials } from "../src/github/credentials";
 import {
 	DEFAULT_RETRY_AFTER_SECONDS,
 	MAX_RETRY_AFTER_SECONDS,
@@ -555,6 +562,81 @@ describe("renewUserToken", () => {
 		const dump = JSON.stringify(rows.results);
 		expect(dump).not.toContain("store-1");
 		expect(dump).not.toContain(renewed.accessToken);
+	});
+});
+
+describe("newerUserToken", () => {
+	it("finds the pair a refresh elsewhere left for a stale one, without calling GitHub", async () => {
+		unspent.add("newer-1");
+		const renewed = await renewUserToken(appEnv, pair("newer-1"));
+		githubCalls = [];
+
+		expect(await newerUserToken(appEnv, pair("newer-1"))).toEqual(renewed);
+		expect(githubCalls).toEqual([]);
+	});
+
+	it("follows a chain of refreshes to the newest pair", async () => {
+		unspent.add("newer-chain");
+		const second = await renewUserToken(appEnv, pair("newer-chain"));
+		const third = await renewUserToken(appEnv, second);
+
+		expect(await newerUserToken(appEnv, pair("newer-chain"))).toEqual(third);
+	});
+
+	it("finds nothing when the pair has not been refreshed", async () => {
+		expect(await newerUserToken(appEnv, pair("never-refreshed"))).toBeUndefined();
+		expect(await newerUserToken(appEnv, { ...pair(""), refreshToken: "" })).toBeUndefined();
+		expect(githubCalls).toEqual([]);
+	});
+
+	it("finds nothing for the newest pair itself", async () => {
+		unspent.add("newer-self");
+		const renewed = await renewUserToken(appEnv, pair("newer-self"));
+		expect(await newerUserToken(appEnv, renewed)).toBeUndefined();
+	});
+
+	it("keeps the handoff longer than an MCP access token lives", () => {
+		expect(HANDOFF_TTL_MS).toBeGreaterThan(ACCESS_TOKEN_TTL_SECONDS * 1000);
+	});
+
+	it("keeps a pair findable for longer than an MCP access token lives", async () => {
+		unspent.add("newer-ttl");
+		const before = Date.now();
+		await renewUserToken(appEnv, pair("newer-ttl"));
+		const row = await rowFor("newer-ttl");
+		expect(row!.expires_at).toBeGreaterThan(before + 60 * 60 * 1000);
+	});
+});
+
+describe("the user token source", () => {
+	const props = (user: UserTokenSet) => ({
+		userId: 1,
+		login: "octocat",
+		installationId: 2,
+		accountLogin: "octo-org",
+		accountType: "Organization" as const,
+		user,
+	});
+
+	it("swaps a stale token for one another session has already refreshed", async () => {
+		unspent.add("source-1");
+		const renewed = await renewUserToken(appEnv, pair("source-1"));
+		githubCalls = [];
+
+		const { user } = createCredentials(appEnv, props(pair("source-1")), "app[bot]");
+		expect(await user.token()).toBe("old-access");
+		expect(await user.renew()).toBe(renewed.accessToken);
+		expect(await user.token()).toBe(renewed.accessToken);
+		// Picking the pair up spends nothing.
+		expect(githubCalls).toEqual([]);
+	});
+
+	it("never refreshes the token itself", async () => {
+		unspent.add("source-2");
+		const { user } = createCredentials(appEnv, props(pair("source-2")), "app[bot]");
+		expect(await user.renew()).toBeNull();
+		expect(githubCalls).toEqual([]);
+		expect(unspent.has("source-2")).toBe(true);
 	});
 });
 
