@@ -10,8 +10,8 @@ import { createGitHubIssuesServer } from "../src/tools";
 /**
  * A smoke test of the MCP transport itself: `agents` serves /mcp through the
  * v2 MCP server SDK's stateless handler, and @modelcontextprotocol/server is
- * pinned to the version agents expects, so this proves the pair still speaks
- * the protocol and that tool schemas reach clients intact.
+ * a peer that agents and this repo version separately, so this proves the pair
+ * still speaks the protocol and that tool schemas reach clients intact.
  */
 describe("the MCP endpoint", () => {
 	const source: TokenSource = {

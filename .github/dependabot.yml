@@ -18,8 +18,10 @@ updates:
       # agents is still 0.x, where a "minor" is semver's breaking bump, so it
       # is excluded from the batch and arrives alone too. Fold it back in once
       # it reaches 1.0. @cloudflare/workers-oauth-provider is 1.x and batched.
-      # @modelcontextprotocol/server is pinned to the exact version agents
-      # names as its peer, so it has to move together with agents.
+      # @modelcontextprotocol/server is pinned to an exact version because its
+      # minors have changed protocol behaviour, so it arrives alone as well. It
+      # must stay within the peer range agents declares (^2.4.0 since 0.38), or
+      # `npm ci` fails; if it doesn't, bump the two together.
       groups:
           dev-minor-patch:
               dependency-type: development
