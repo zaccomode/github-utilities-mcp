@@ -1,7 +1,8 @@
 import { env } from "cloudflare:workers";
 import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
 import { createMcpHandler } from "agents/mcp/server";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { version } from "../package.json";
 import type { AppEnv } from "../src/env";
 import type { TokenSource } from "../src/github/client";
 import { MCP_HANDLER_OPTIONS } from "../src/index";
@@ -14,6 +15,8 @@ import { createGitHubIssuesServer } from "../src/tools";
  * still speaks the protocol and that tool schemas reach clients intact.
  */
 describe("the MCP endpoint", () => {
+	afterEach(() => vi.unstubAllGlobals());
+
 	const source: TokenSource = {
 		kind: "app",
 		label: "a test identity",
@@ -28,14 +31,15 @@ describe("the MCP endpoint", () => {
 	async function call(
 		body: unknown,
 		sessionId?: string,
-		extra: { headers?: Record<string, string>; options?: object } = {},
+		extra: { headers?: Record<string, string>; options?: object; source?: TokenSource } = {},
 	) {
+		const identity = extra.source ?? source;
 		const server = createGitHubIssuesServer({
 			env: env as unknown as AppEnv,
 			creds: {
-				app: source,
-				user: source,
-				as: () => source,
+				app: identity,
+				user: identity,
+				as: () => identity,
 				userRefreshToken: () => "ghr_test",
 			},
 			tenant: {
@@ -87,7 +91,10 @@ describe("the MCP endpoint", () => {
 			},
 		});
 		expect(init.status).toBe(200);
-		expect((await json(init)).result.serverInfo.name).toBe("github-issues");
+		expect((await json(init)).result.serverInfo).toMatchObject({
+			name: "github-issues",
+			version,
+		});
 
 		const session = init.headers.get("mcp-session-id") ?? undefined;
 		const list = await call(
@@ -128,6 +135,40 @@ describe("the MCP endpoint", () => {
 		expect(body.error ?? body.result?.isError).toBeTruthy();
 		expect(error).toMatch(/issue_number/);
 		expect(error).not.toMatch(/No GitHub calls/);
+	});
+
+	it("redacts credentials from both forms of a tool result", async () => {
+		const token = `ghp_${"A".repeat(36)}`;
+		// The unclosed key header must not swallow the JSON that follows it.
+		const title = "-----BEGIN PRIVATE KEY";
+		vi.stubGlobal("fetch", async () =>
+			Response.json({
+				number: 7,
+				title,
+				state: "open",
+				labels: [],
+				body: `leak ${token} -----`,
+			}),
+		);
+
+		const response = await call(
+			{
+				jsonrpc: "2.0",
+				id: 5,
+				method: "tools/call",
+				params: {
+					name: "get_issue",
+					arguments: { owner: "acme", repo: "app", issue_number: 7 },
+				},
+			},
+			undefined,
+			{ source: { ...source, token: async () => "ghs_test" } },
+		);
+		const { result } = await json(response);
+		expect(result.isError).toBeFalsy();
+		expect(result.structuredContent).toMatchObject({ title, body: "leak [redacted] -----" });
+		expect(JSON.parse(result.content[0].text)).toEqual(result.structuredContent);
+		expect(JSON.stringify(result)).not.toContain(token);
 	});
 
 	it("accepts browser-based clients that send an Origin header", async () => {

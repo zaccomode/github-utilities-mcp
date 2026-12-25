@@ -586,3 +586,14 @@ export function scrub(text: string): string {
 		"[redacted]",
 	);
 }
+
+/**
+ * `scrub` for a tool result: the plain JSON form of `data`, with every string
+ * in it scrubbed. Each value is scrubbed on its own because the key pattern can
+ * match across quotes, which in serialized JSON would leave it unparseable.
+ */
+export function scrubJson(data: unknown): unknown {
+	return JSON.parse(JSON.stringify(data), (_key, value) =>
+		typeof value === "string" ? scrub(value) : value,
+	);
+}
