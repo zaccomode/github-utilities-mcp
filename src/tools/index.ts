@@ -1,5 +1,6 @@
 import { type CallToolResult, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { version } from "../../package.json";
 import { checkQuota, recordUsage } from "../db/usage";
 import { gh, ghGraphQL, seg } from "../github/client";
 import { compactComment, compactIssue, compactLabel, compactPullRequest } from "../shape";
@@ -13,6 +14,7 @@ import {
 	repoPath,
 	repoShape,
 	scrub,
+	scrubJson,
 	withClosingKeywords,
 } from "./common";
 import { registerReleaseAssetTools } from "./release-assets";
@@ -43,7 +45,7 @@ const CLOSING_ISSUES_QUERY = `
 export function createGitHubIssuesServer(ctx: ToolContext): McpServer {
 	const server = new McpServer({
 		name: "github-issues",
-		version: "2.9.0",
+		version,
 	});
 
 	/** Wraps a handler so GitHub failures surface as tool errors, not exceptions. */
@@ -61,10 +63,10 @@ export function createGitHubIssuesServer(ctx: ToolContext): McpServer {
 				ctx.waitUntil(recordUsage(ctx.env, ctx.tenant.installationId, "tool_call"));
 
 				try {
-					const data = await handler(args);
+					const data = scrubJson(await handler(args));
 					return {
 						structuredContent: data as Record<string, unknown>,
-						content: [{ type: "text", text: scrub(JSON.stringify(data, null, 2)) }],
+						content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
 					};
 				} catch (error) {
 					const identity = ranAs(config.inputSchema, args);
